@@ -31,7 +31,10 @@ module Payload
         end
 
         def create(objects, idempotency_key: nil)
-            headers = { 'Idempotency-Key' => idempotency_key } if idempotency_key
+            headers = nil
+            if idempotency_key
+                headers = { 'Idempotency-Key' => idempotency_key }
+            end
             return self._get_request().create(objects, headers)
         end
 

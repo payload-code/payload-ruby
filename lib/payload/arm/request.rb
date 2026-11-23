@@ -218,8 +218,12 @@ module Payload
 			end
 
 			request_headers = {}
-			request_headers['X-API-Version'] = @session.api_version if @session.api_version
-			request_headers.merge!(headers) if headers
+			if @session.api_version
+				request_headers['X-API-Version'] = @session.api_version
+			end
+			if headers
+				request_headers.merge!(headers)
+			end
 			request_headers.each { |name, value| request.add_field(name, value) }
 
 			response = self._execute_request(http, request)
