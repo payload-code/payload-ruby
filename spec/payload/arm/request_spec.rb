@@ -397,7 +397,7 @@ RSpec.describe Payload::ARMRequest do
             {
                 'IdempotencyInProgress' => ['409', Payload::IdempotencyInProgress],
                 'IdempotencyUnreplayable' => ['409', Payload::IdempotencyUnreplayable],
-                'IdempotencyKeyReused' => ['400', Payload::IdempotencyKeyReused],
+                'IdempotencyKeyReused' => ['422', Payload::IdempotencyKeyReused],
                 'ServiceUnavailable' => ['503', Payload::ServiceUnavailable],
             }.each do |error_type, (status, error_class)|
                 context "when the API responds with #{status} #{error_type}" do

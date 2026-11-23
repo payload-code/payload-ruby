@@ -34,7 +34,7 @@ module Payload
 	end
 
 	class IdempotencyKeyReused < BadRequest
-		@code='400'
+		@code='422'
 	end
 
 	class InvalidAttributes < PayloadError
