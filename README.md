@@ -87,16 +87,33 @@ See the [Idempotency documentation](https://docs.payload.com/v2/api-reference/id
 for key rules and responses.
 
 ```ruby
-pl = Payload::Session.new('secret_key_3bW9JMZtPVDOfFNzwRdfE')
+pl = Payload::Session.new(
+    'secret_key_3bW9JMZtPVDOfFNzwRdfE',
+    api_version: 'v2'
+)
 
-payment = pl.create(
-    Payload::Payment.new(
-        amount: 100.0,
-        payment_method: Payload::Card.new(
-            card_number: '4242 4242 4242 4242'
-        )
+transaction = pl.create(
+    Payload::Transaction.new(
+        type: 'payment',
+        amount: 150.00,
+        sender: {
+            method: {
+                type: 'card',
+                card: {
+                    card_number: '4111111111111111',
+                    expiry: '12/25',
+                    card_code: '123'
+                },
+                billing_address: {
+                    postal_code: '12345'
+                }
+            }
+        },
+        receiver: {
+            account_id: 'acct_receiver123'
+        }
     ),
-    idempotency_key: 'order-1234'
+    idempotency_key: 'order-7f3a9b2c1d0e4f5a'
 )
 ```
 
