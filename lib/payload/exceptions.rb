@@ -5,6 +5,8 @@ module Payload
 			attr_reader :code
 		end
 
+		attr_accessor :idempotency_key
+
 		def initialize(msg, details = nil)
 			super(msg)
 			@details = details
@@ -12,6 +14,9 @@ module Payload
 	end
 
 	class UnknownResponse < PayloadError
+	end
+
+	class ConnectionError < PayloadError
 	end
 
 	class BadRequest < PayloadError

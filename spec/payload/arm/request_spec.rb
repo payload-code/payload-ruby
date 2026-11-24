@@ -350,69 +350,291 @@ RSpec.describe Payload::ARMRequest do
                 expect(oauth_token.session).to eq(pl)
             end
         end
+    end
 
-        describe "idempotency_key" do
-            let(:session) { Payload::Session.new('test_key', 'https://api.payload.com') }
-            let(:sent_requests) { [] }
+    describe "idempotency_key" do
+        let(:session) { Payload::Session.new('test_key', 'https://api.payload.com') }
+        let(:sent_requests) { [] }
 
+        before do
+            response = double(code: '200', body: '{"id": "acct_1", "object": "customer"}')
+            allow_any_instance_of(Payload::ARMRequest).to receive(:_execute_request) do |_req, _http, request|
+                sent_requests << request
+                response
+            end
+        end
+
+        context "when passed to Session#create with an ARMObject" do
+            before { session.create(Payload::Customer.new(name: 'Jane'), idempotency_key: 'order-abc-1234567') }
+
+            it "sends the Idempotency-Key header" do
+                expect(sent_requests.last['Idempotency-Key']).to eq('order-abc-1234567')
+            end
+
+            it "leaves the request body unchanged" do
+                expect(JSON.parse(sent_requests.last.body)).to eq({ 'name' => 'Jane' })
+            end
+        end
+
+        context "when omitted from Session#create" do
+            before { session.create(Payload::Customer.new(name: 'Jane')) }
+
+            it "does not send the Idempotency-Key header" do
+                expect(sent_requests.last['Idempotency-Key']).to be_nil
+            end
+        end
+
+        context "when the session has an api_version" do
+            let(:session) { Payload::Session.new('test_key', 'https://api.payload.com', '2.1') }
+
+            before { session.create(Payload::Customer.new(name: 'Jane'), idempotency_key: 'order-abc-1234567') }
+
+            it "sends both the X-API-Version and Idempotency-Key headers" do
+                expect(sent_requests.last['X-API-Version']).to eq('2.1')
+                expect(sent_requests.last['Idempotency-Key']).to eq('order-abc-1234567')
+            end
+        end
+
+        {
+            'IdempotencyInProgress' => ['409', Payload::IdempotencyInProgress],
+            'IdempotencyUnreplayable' => ['409', Payload::IdempotencyUnreplayable],
+            'IdempotencyKeyReused' => ['422', Payload::IdempotencyKeyReused],
+            'ServiceUnavailable' => ['503', Payload::ServiceUnavailable],
+        }.each do |error_type, (status, error_class)|
+            context "when the API responds with #{status} #{error_type}" do
+                before do
+                    error_body = { 'object' => 'error', 'error_type' => error_type, 'error_description' => 'nope' }
+                    allow_any_instance_of(Payload::ARMRequest).to receive(:_execute_request)
+                        .and_return(double(code: status, body: error_body.to_json))
+                end
+
+                it "raises #{error_class}" do
+                    expect {
+                        session.create(Payload::Customer.new(name: 'Jane'), idempotency_key: 'order-abc-1234567')
+                    }.to raise_error(error_class, 'nope')
+                end
+            end
+        end
+    end
+
+    describe "max_retries" do
+        let(:max_retries) { 2 }
+        let(:session) { Payload::Session.new('test_key', 'https://api.payload.com', max_retries: max_retries) }
+        let(:customer) { Payload::Customer.new(name: 'Jane') }
+        let(:sent_requests) { [] }
+        let(:sleeps) { [] }
+        let(:outcomes) { [] }
+        let(:ok_response) { double(code: '200', body: '{"id": "acct_1", "object": "customer"}') }
+        let(:uuid_pattern) { /\A\h{8}-\h{4}-\h{4}-\h{4}-\h{12}\z/ }
+
+        def error_response(status, error_type)
+            body = { 'object' => 'error', 'error_type' => error_type, 'error_description' => 'nope' }
+            double(code: status, body: body.to_json)
+        end
+
+        before do
+            allow_any_instance_of(Payload::ARMRequest).to receive(:sleep) { |_req, seconds| sleeps << seconds }
+            allow_any_instance_of(Payload::ARMRequest).to receive(:_execute_request) do |_req, _http, request|
+                sent_requests << request
+                outcome = outcomes.shift
+                raise outcome if outcome.is_a?(Exception)
+                outcome
+            end
+        end
+
+        context "when the caller passes an idempotency_key" do
+            it "keeps the caller's key" do
+                outcomes << ok_response
+                session.create(customer, idempotency_key: 'order-abc-1234567')
+                expect(sent_requests.last['Idempotency-Key']).to eq('order-abc-1234567')
+            end
+        end
+
+        context "when the caller does not pass an idempotency_key" do
+            it "sends a generated UUID as the Idempotency-Key" do
+                outcomes << ok_response
+                session.create(customer)
+                expect(sent_requests.last['Idempotency-Key']).to match(uuid_pattern)
+            end
+
+            it "sends a generated key for a bulk create and leaves the rejection to the API" do
+                outcomes << error_response('400', 'BadRequest')
+                expect {
+                    session.create([customer, Payload::Customer.new(name: 'John')])
+                }.to raise_error(Payload::BadRequest)
+                expect(sent_requests.last['Idempotency-Key']).to match(uuid_pattern)
+                expect(sent_requests.size).to eq(1)
+            end
+        end
+
+        context "when the API rejects the key for the resource" do
+            it "raises the API error and does not retry" do
+                body = {
+                    'object' => 'error',
+                    'error_type' => 'BadRequest',
+                    'error_description' => 'Idempotency-Key is not supported for this resource',
+                }
+                outcomes << double(code: '400', body: body.to_json)
+                expect { session.create(customer) }.to raise_error(
+                    Payload::BadRequest, /not supported for this resource/
+                )
+                expect(sent_requests.size).to eq(1)
+            end
+        end
+
+        context "when max_retries is 0" do
+            let(:max_retries) { 0 }
+
+            it "does not send a generated key" do
+                outcomes << ok_response
+                session.create(customer)
+                expect(sent_requests.last['Idempotency-Key']).to be_nil
+            end
+
+            it "does not send a generated key from a resource create" do
+                outcomes << ok_response
+                session.Customer.create(name: 'Jane')
+                expect(sent_requests.last['Idempotency-Key']).to be_nil
+            end
+
+            it "does not retry a network error even with a caller key" do
+                outcomes << Errno::ECONNRESET.new
+                expect {
+                    session.create(customer, idempotency_key: 'order-abc-1234567')
+                }.to raise_error(Errno::ECONNRESET)
+                expect(sent_requests.size).to eq(1)
+            end
+        end
+
+        context "when a network error is followed by a success" do
             before do
-                response = double(code: '200', body: '{"id": "acct_1", "object": "customer"}')
-                allow_any_instance_of(Payload::ARMRequest).to receive(:_execute_request) do |_req, _http, request|
-                    sent_requests << request
-                    response
+                outcomes << Errno::ECONNRESET.new << ok_response
+            end
+
+            it "retries and returns the created object" do
+                result = session.create(customer)
+                expect(result).to be_a(Payload::Customer)
+                expect(sent_requests.size).to eq(2)
+            end
+
+            it "waits between attempts" do
+                session.create(customer)
+                expect(sleeps.size).to eq(1)
+                expect(sleeps.first).to be_between(0.25, 0.5)
+            end
+        end
+
+        context "when every attempt hits a network error" do
+            before do
+                outcomes << Net::ReadTimeout.new << Net::ReadTimeout.new << Net::ReadTimeout.new
+            end
+
+            it "raises ConnectionError carrying the key that was sent" do
+                expect { session.create(customer) }.to raise_error(Payload::ConnectionError) do |error|
+                    expect(error.idempotency_key).to eq(sent_requests.last['Idempotency-Key'])
+                    expect(error.idempotency_key).to match(uuid_pattern)
+                    expect(error.cause).to be_a(Net::ReadTimeout)
                 end
             end
 
-            context "when passed to Session#create with an ARMObject" do
-                before { session.create(Payload::Customer.new(name: 'Jane'), idempotency_key: 'order-abc-1234567') }
+            it "makes max_retries + 1 attempts" do
+                expect { session.create(customer) }.to raise_error(Payload::ConnectionError)
+                expect(sent_requests.size).to eq(3)
+            end
 
-                it "sends the Idempotency-Key header" do
-                    expect(sent_requests.last['Idempotency-Key']).to eq('order-abc-1234567')
-                end
+            it "keeps the caller's key on the error" do
+                expect {
+                    session.create(customer, idempotency_key: 'order-abc-1234567')
+                }.to raise_error(Payload::ConnectionError) { |error|
+                    expect(error.idempotency_key).to eq('order-abc-1234567')
+                }
+            end
+        end
 
-                it "leaves the request body unchanged" do
-                    expect(JSON.parse(sent_requests.last.body)).to eq({ 'name' => 'Jane' })
+        context "when the API responds with a retryable error" do
+            [
+                ['503', 'ServiceUnavailable'],
+                ['409', 'IdempotencyInProgress'],
+            ].each do |status, error_type|
+                it "retries #{status} #{error_type} and returns the created object" do
+                    outcomes << error_response(status, error_type) << ok_response
+                    expect(session.create(customer)).to be_a(Payload::Customer)
+                    expect(sent_requests.size).to eq(2)
                 end
             end
 
-            context "when omitted from Session#create" do
-                before { session.create(Payload::Customer.new(name: 'Jane')) }
-
-                it "does not send the Idempotency-Key header" do
-                    expect(sent_requests.last['Idempotency-Key']).to be_nil
-                end
+            it "raises the API error with the key once retries run out" do
+                3.times { outcomes << error_response('503', 'ServiceUnavailable') }
+                expect { session.create(customer) }.to raise_error(Payload::ServiceUnavailable) { |error|
+                    expect(error.idempotency_key).to match(uuid_pattern)
+                }
+                expect(sent_requests.size).to eq(3)
             end
+        end
 
-            context "when the session has an api_version" do
-                let(:session) { Payload::Session.new('test_key', 'https://api.payload.com', '2.1') }
-
-                before { session.create(Payload::Customer.new(name: 'Jane'), idempotency_key: 'order-abc-1234567') }
-
-                it "sends both the X-API-Version and Idempotency-Key headers" do
-                    expect(sent_requests.last['X-API-Version']).to eq('2.1')
-                    expect(sent_requests.last['Idempotency-Key']).to eq('order-abc-1234567')
-                end
-            end
-
+        context "when the API responds with an error that retrying cannot fix" do
             {
-                'IdempotencyInProgress' => ['409', Payload::IdempotencyInProgress],
-                'IdempotencyUnreplayable' => ['409', Payload::IdempotencyUnreplayable],
                 'IdempotencyKeyReused' => ['422', Payload::IdempotencyKeyReused],
-                'ServiceUnavailable' => ['503', Payload::ServiceUnavailable],
+                'IdempotencyUnreplayable' => ['409', Payload::IdempotencyUnreplayable],
+                'BadRequest' => ['400', Payload::BadRequest],
             }.each do |error_type, (status, error_class)|
-                context "when the API responds with #{status} #{error_type}" do
-                    before do
-                        error_body = { 'object' => 'error', 'error_type' => error_type, 'error_description' => 'nope' }
-                        allow_any_instance_of(Payload::ARMRequest).to receive(:_execute_request)
-                            .and_return(double(code: status, body: error_body.to_json))
-                    end
-
-                    it "raises #{error_class}" do
-                        expect {
-                            session.create(Payload::Customer.new(name: 'Jane'), idempotency_key: 'order-abc-1234567')
-                        }.to raise_error(error_class, 'nope')
-                    end
+                it "does not retry #{status} #{error_type}" do
+                    outcomes << error_response(status, error_type)
+                    expect { session.create(customer) }.to raise_error(error_class)
+                    expect(sent_requests.size).to eq(1)
                 end
+            end
+        end
+
+        context "when the create does not go through Session#create" do
+            it "sends a generated key and retries" do
+                outcomes << Errno::ECONNRESET.new << ok_response
+                expect(session.Customer.create(name: 'Jane')).to be_a(Payload::Customer)
+                expect(sent_requests.size).to eq(2)
+                expect(sent_requests.last['Idempotency-Key']).to match(uuid_pattern)
+            end
+
+            it "raises ConnectionError carrying the generated key when retries run out" do
+                3.times { outcomes << Errno::ECONNRESET.new }
+                expect { session.Customer.create(name: 'Jane') }.to raise_error(Payload::ConnectionError) { |error|
+                    expect(error.idempotency_key).to eq(sent_requests.last['Idempotency-Key'])
+                }
+            end
+        end
+
+        context "when a proxy returns a page that is not JSON" do
+            let(:proxy_page) { double(code: '502', body: '<html>Bad Gateway</html>') }
+
+            it "retries and returns the created object" do
+                outcomes << proxy_page << ok_response
+                expect(session.create(customer)).to be_a(Payload::Customer)
+                expect(sent_requests.size).to eq(2)
+            end
+
+            it "raises UnknownResponse with the status and the key once retries run out" do
+                3.times { outcomes << proxy_page }
+                expect { session.create(customer) }.to raise_error(Payload::UnknownResponse, /HTTP 502/) { |error|
+                    expect(error.idempotency_key).to match(uuid_pattern)
+                }
+                expect(sent_requests.size).to eq(3)
+            end
+
+            context "and max_retries is 0" do
+                let(:max_retries) { 0 }
+
+                it "raises UnknownResponse without retrying" do
+                    outcomes << proxy_page
+                    expect { session.create(customer) }.to raise_error(Payload::UnknownResponse, /HTTP 502/)
+                    expect(sent_requests.size).to eq(1)
+                end
+            end
+        end
+
+        context "when a GET hits a network error" do
+            it "does not retry" do
+                outcomes << Errno::ECONNRESET.new
+                expect { session.Customer.get('acct_1') }.to raise_error(Errno::ECONNRESET)
+                expect(sent_requests.size).to eq(1)
             end
         end
     end

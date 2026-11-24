@@ -22,6 +22,26 @@ RSpec.describe Payload::Session do
                 expect(instance2.api_url).to eq('https://api.hello.co')
             end
         end
+
+        context "when the user does not set max_retries" do
+            it "defaults to 0" do
+                expect(described_class.new('test_key').max_retries).to eq(0)
+            end
+        end
+
+        context "when the user sets max_retries" do
+            it "stores it on the session" do
+                expect(described_class.new('test_key', max_retries: 2).max_retries).to eq(2)
+            end
+
+            [-1, 2.5, '2', true].each do |value|
+                it "raises ArgumentError for #{value.inspect}" do
+                    expect {
+                        described_class.new('test_key', max_retries: value)
+                    }.to raise_error(ArgumentError, /max_retries must be an Integer of 0 or more/)
+                end
+            end
+        end
     end
 
     describe "#attr" do
