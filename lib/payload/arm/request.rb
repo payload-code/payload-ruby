@@ -2,11 +2,20 @@ require "payload/exceptions"
 require "payload/utils"
 require "payload/arm/attr"
 require "net/http"
+require "securerandom"
 require "uri"
 require "json"
 
 module Payload
 	class ARMRequest
+		RETRYABLE_ERRORS = [
+			Net::OpenTimeout, Net::ReadTimeout, EOFError, SocketError,
+			Errno::ECONNREFUSED, Errno::ECONNRESET, Errno::EHOSTUNREACH, Errno::ETIMEDOUT,
+			Payload::ServiceUnavailable, Payload::IdempotencyInProgress, Payload::UnknownResponse,
+		].freeze
+		RETRY_BASE_DELAY = 0.5
+		RETRY_MAX_DELAY = 2.0
+
 		@cls = nil
 
 		def initialize(cls=nil, session=nil)
@@ -131,7 +140,7 @@ module Payload
 				._request('Delete')
 		end
 
-		def create(data)
+		def create(data, headers = nil)
 			if data.is_a? Array
 				data = data.map do |obj|
 					if obj.kind_of?(ARMObject)
@@ -161,11 +170,42 @@ module Payload
 				end
 			end
 
-			return self._request('Post', json: data)
+			return self._with_retries(headers) do |request_headers|
+				self._request('Post', json: data, headers: request_headers)
+			end
 		end
 
 		def _execute_request(http, request)
 			http.request(request)
+		end
+
+		def _with_retries(headers)
+			max_retries = @session.max_retries
+			if max_retries <= 0
+				return yield headers
+			end
+
+			if !(headers && headers['Idempotency-Key'])
+				headers = (headers || {}).merge('Idempotency-Key' => SecureRandom.uuid)
+			end
+
+			attempt = 0
+			begin
+				return yield headers
+			rescue *RETRYABLE_ERRORS => error
+				if attempt >= max_retries
+					if !error.is_a?(Payload::PayloadError)
+						error = Payload::ConnectionError.new(error.message)
+					end
+					error.idempotency_key = headers['Idempotency-Key']
+					raise error
+				end
+
+				attempt += 1
+				delay = [RETRY_BASE_DELAY * (2 ** (attempt - 1)), RETRY_MAX_DELAY].min
+				sleep(delay * (0.5 + rand / 2))
+				retry
+			end
 		end
 
 		def request_params
@@ -178,7 +218,7 @@ module Payload
 			params
 		end
 
-		def _request(method, id: nil, json: nil)
+		def _request(method, id: nil, json: nil, headers: nil)
 			if !@cls.nil?
 				if @cls.spec.key?("endpoint")
 					endpoint = @cls.spec["endpoint"]
@@ -217,9 +257,14 @@ module Payload
 				request.add_field('Content-Type', 'application/json')
 			end
 
+			request_headers = {}
 			if @session.api_version
-				request.add_field('X-API-Version', @session.api_version)
+				request_headers['X-API-Version'] = @session.api_version
 			end
+			if headers
+				request_headers.merge!(headers)
+			end
+			request_headers.each { |name, value| request.add_field(name, value) }
 
 			response = self._execute_request(http, request)
 
@@ -229,7 +274,7 @@ module Payload
 				if response.code == '500'
 					raise Payload::InternalError.new
 				else
-					raise Payload::UnknownResponse.new
+					raise Payload::UnknownResponse.new("Unexpected response from the API (HTTP #{response.code})")
 				end
 			end
 

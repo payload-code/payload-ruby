@@ -5,6 +5,8 @@ module Payload
 			attr_reader :code
 		end
 
+		attr_accessor :idempotency_key
+
 		def initialize(msg, details = nil)
 			super(msg)
 			@details = details
@@ -12,6 +14,9 @@ module Payload
 	end
 
 	class UnknownResponse < PayloadError
+	end
+
+	class ConnectionError < PayloadError
 	end
 
 	class BadRequest < PayloadError
@@ -33,6 +38,10 @@ module Payload
 		end
 	end
 
+	class IdempotencyKeyReused < BadRequest
+		@code='422'
+	end
+
 	class InvalidAttributes < PayloadError
 		@code='400'
 	end
@@ -47,6 +56,14 @@ module Payload
 
 	class NotFound < PayloadError
 		@code='404'
+	end
+
+	class IdempotencyInProgress < PayloadError
+		@code='409'
+	end
+
+	class IdempotencyUnreplayable < PayloadError
+		@code='409'
 	end
 
 	class TooManyRequests < PayloadError
