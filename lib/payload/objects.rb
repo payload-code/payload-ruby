@@ -82,6 +82,22 @@ module Payload
 		@spec = { 'object' => 'payment_link' }
 	end
 
+	class Dispute < ARMObject
+		@spec = { 'object' => 'dispute' }
+	end
+
+	class DisputeStage < ARMObject
+		@spec = { 'object' => 'dispute_stage' }
+	end
+
+	class DisputeResponse < ARMObject
+		@spec = { 'object' => 'dispute_response' }
+	end
+
+	class DisputeAttachment < ARMObject
+		@spec = { 'object' => 'dispute_attachment' }
+	end
+
 	# V1 objects
 	class LineItem < ARMObject
 		@spec = { 'object' => 'line_item' }
